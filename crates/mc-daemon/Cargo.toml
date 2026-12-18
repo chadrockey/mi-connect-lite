@@ -34,5 +34,21 @@ ring.workspace = true
 signal-hook.workspace = true
 tempfile = "3"
 
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dev-dependencies]
+prost = "0.14"
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
+tonic-prost = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_Ole",
+] }
+
 [lints]
 workspace = true
