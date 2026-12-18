@@ -382,7 +382,16 @@ impl Cast {
                 wire::MSG_MOUSE | wire::MSG_FINGER | wire::MSG_KEYBOARD | wire::MSG_COMMAND
                     if self.screen.is_some() =>
                 {
-                    events.push(Event::Input(kind, body.to_vec()));
+                    let fields = mc_proto::pb::decode(body)?;
+                    let field = |tag| mc_proto::pb::varint(&fields, tag);
+                    let matches_screen = if kind == wire::MSG_COMMAND {
+                        field(1) == Some(1)
+                    } else {
+                        field(2) == Some(1) && field(1) == self.screen.map(|s| s.session_id)
+                    };
+                    if matches_screen {
+                        events.push(Event::Input(kind, body.to_vec()));
+                    }
                 }
                 _ => {}
             }
