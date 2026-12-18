@@ -540,6 +540,9 @@ impl ProtoScreenConfigurationChanged {
         if self.height != 0 {
             enc.varint(7, u64::from(self.height));
         }
+        if self.is_landscape {
+            enc.varint(14, 1);
+        }
         enc.into_vec()
     }
 }

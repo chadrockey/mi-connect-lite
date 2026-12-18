@@ -10,6 +10,10 @@ repository.workspace = true
 name = "mcl"
 path = "src/main.rs"
 
+[[test]]
+name = "virtual-phone-protocol"
+path = "examples/virtual-phone/protocol.rs"
+
 [dependencies]
 mc-core.workspace = true
 mc-proto.workspace = true
