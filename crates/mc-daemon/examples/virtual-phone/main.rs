@@ -1,5 +1,7 @@
 //! Loopback virtual phone for testing the native casting client.
 mod adb;
+#[cfg(target_os = "macos")]
+mod bonjour;
 mod control;
 mod input;
 mod wfd;
@@ -159,13 +161,31 @@ fn identity(id: &str) -> DidShort {
     DidShort::from_bytes([digest[0], digest[1], digest[2], digest[3]])
 }
 
-fn serve(source: impl Source, id: &str, name: &str) -> io::Result<()> {
+fn display(did: DidShort, name: &str, port: u16) {
+    let endpoint = format!("127.0.0.1:{port}");
+    println!("{} {name} {endpoint}", did.to_text());
+    println!("mcl native-mirror --no-account --to {endpoint}");
+    #[cfg(target_os = "macos")]
+    println!("MiConnectMirror --no-account --target {endpoint}");
+}
+
+fn serve(source: impl Source, id: &str, name: &str, publish: bool) -> io::Result<()> {
     let stop = mc_daemon::install_signal_flag().map_err(io::Error::other)?;
     let did = identity(id);
     let mut phone = Phone::bind(did, name, source)?;
-    let endpoint = phone.control.local_addr()?;
-    println!("{} {name} {endpoint}", did.to_text());
-    println!("mcl native-mirror --no-account --to {endpoint}");
+    let port = phone.control.local_addr()?.port();
+    #[cfg(target_os = "macos")]
+    let _registration = publish
+        .then(|| bonjour::Registration::start(did, name, port))
+        .transpose()?;
+    #[cfg(not(target_os = "macos"))]
+    if publish {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Bonjour requires macOS",
+        ));
+    }
+    display(did, name, port);
     while !stop.load(Ordering::Relaxed) {
         phone.tick()?;
         thread::sleep(TICK);
@@ -173,19 +193,33 @@ fn serve(source: impl Source, id: &str, name: &str) -> io::Result<()> {
     Ok(())
 }
 
+const USAGE: &str = "usage: virtual-phone (--fixture | --adb emulator-PORT) [--bonjour]\n       virtual-phone --discover (macOS only)";
+
 fn main() -> io::Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mut args: Vec<_> = std::env::args().skip(1).collect();
+    let publish = args.last().is_some_and(|arg| arg == "--bonjour");
+    if publish {
+        args.pop();
+    }
     match args.as_slice() {
-        [arg] if arg == "--fixture" => serve(Fixture::default(), "fixture", "Test Phone"),
+        [arg] if arg == "--fixture" => serve(Fixture::default(), "fixture", "Test Phone", publish),
         [arg, serial] if arg == "--adb" => {
             let device = adb::Device::new(serial)?;
             let avd = device.avd_name()?;
-            serve(device, &format!("avd/{avd}"), "Android Emulator")
+            serve(device, &format!("avd/{avd}"), "Android Emulator", publish)
         }
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "usage: virtual-phone --fixture | --adb emulator-PORT",
-        )),
+        #[cfg(target_os = "macos")]
+        [arg] if arg == "--discover" && !publish => {
+            for (did, name, port) in bonjour::discover()? {
+                display(did, &name, port);
+            }
+            Ok(())
+        }
+        [arg] if arg == "--help" || arg == "-h" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
     }
 }
 
