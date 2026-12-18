@@ -350,7 +350,11 @@ impl UdpOutput {
         if self.pending.is_empty() || Instant::now() < self.next_burst {
             return Ok(());
         }
-        for _ in 0..32 {
+        // The Windows receiver waits for RTSP before draining up to 64 UDP
+        // datagrams. Pace large keyframes across timer ticks so the final
+        // video fragments and following audio fit in the receive buffer.
+        let (burst, interval_ms) = if cfg!(windows) { (16, 4) } else { (32, 1) };
+        for _ in 0..burst {
             let Some(packet) = self.pending.front() else {
                 break;
             };
@@ -362,7 +366,7 @@ impl UdpOutput {
                 Err(err) => return Err(err),
             }
         }
-        self.next_burst = Instant::now() + Duration::from_millis(1);
+        self.next_burst = Instant::now() + Duration::from_millis(interval_ms);
         Ok(())
     }
 }

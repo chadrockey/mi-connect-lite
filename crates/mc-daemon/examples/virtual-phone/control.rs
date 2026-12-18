@@ -65,6 +65,9 @@ impl Link {
         for _ in 0..64 {
             let (len, from) = match self.socket.recv_from(&mut buf) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if self.peer.is_none() && e.kind() == io::ErrorKind::ConnectionReset => {
+                    continue;
+                }
                 packet => packet?,
             };
             if let Some(peer) = self.peer {
@@ -173,7 +176,14 @@ impl Server {
                 events.push(Event::Close);
             }
             self.disconnect();
-            if let Ok(error) = error.downcast::<io::Error>() {
+            // Winsock reports an ICMP port-unreachable reply on a later UDP
+            // operation after the client exits. Only that session has ended.
+            if let Ok(error) = error.downcast::<io::Error>()
+                && !matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+                )
+            {
                 return Err(*error);
             }
         }
