@@ -2,7 +2,7 @@ use super::*;
 use mc_daemon::native_mirror::MirrorStateEvent;
 use mc_mirror::audio::{AudioAccessUnit, AudioCodec};
 use mc_mirror::ts_demux::split_annex_b_nalus;
-use mc_mirror::wire::{FingerCoord, ProtoFinger};
+use mc_mirror::wire::{FingerCoord, MouseAction, ProtoFinger, TouchAction};
 use std::process::Command;
 
 type Live = Phone<grpc::Device>;
@@ -237,6 +237,32 @@ impl Session {
         wait_for_guest(phone, || guest.contacts() == 0, "contacts stayed down");
     }
 
+    fn disconnect_with_contact(self, phone: &mut Live, guest: &Guest) {
+        let (width, height) = phone.source.size();
+        let x = i32::try_from(width / 2).unwrap();
+        let y = i32::try_from(height / 3).unwrap();
+        for action in [MouseAction::Move, MouseAction::WheelBackward] {
+            assert!(self.client.send_input(MirrorInputCommand::Mouse {
+                action,
+                x,
+                y,
+                scroll_delta: 1,
+            }));
+        }
+        assert!(self.client.send_input(MirrorInputCommand::Touch {
+            action: TouchAction::Down,
+            x,
+            y,
+        }));
+        wait_for_guest(phone, || guest.contacts() == 1, "no held contact");
+        self.stop(phone);
+        wait_for_guest(
+            phone,
+            || guest.contacts() == 0,
+            "disconnect left a contact down",
+        );
+    }
+
     fn typing(&self, phone: &mut Live, guest: &Guest) {
         observe(phone, || {
             guest.start("android.settings.APP_SEARCH_SETTINGS");
@@ -356,5 +382,5 @@ fn live_grpc_video_audio_and_input_across_reconnect() {
     second.home(&mut phone, &guest);
     second.typing(&mut phone, &guest);
     second.home(&mut phone, &guest);
-    second.stop(&mut phone);
+    second.disconnect_with_contact(&mut phone, &guest);
 }
