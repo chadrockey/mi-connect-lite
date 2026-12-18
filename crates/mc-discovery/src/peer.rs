@@ -6,8 +6,9 @@
 //! overwrites, and only reports a peer as usable once the parts needed to reach
 //! it are all present.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
 
 use mc_proto::did::DidShort;
 use mc_proto::discovery::TxtRecord;
@@ -48,7 +49,7 @@ impl PeerRecord {
     pub fn is_reachable(&self) -> bool {
         self.host.is_some()
             && self.port.is_some()
-            && self.advert().is_some()
+            && self.link_port().is_some()
             && !self.addresses.is_empty()
     }
 
@@ -93,6 +94,7 @@ impl PeerRecord {
 #[derive(Debug, Default)]
 pub struct PeerStore {
     peers: BTreeMap<DidShort, PeerRecord>,
+    early_addresses: VecDeque<(Instant, String, Ipv4Addr)>,
 }
 
 /// What changed in the store as the result of applying one record.
@@ -104,6 +106,8 @@ pub enum Change {
     Updated(DidShort),
     /// A peer was seen for the first time.
     Added(DidShort),
+    /// A previously known peer withdrew its service.
+    Removed(DidShort),
 }
 
 impl PeerStore {
@@ -143,10 +147,12 @@ impl PeerStore {
 
     /// Applies one decoded record.
     ///
-    /// Records that do not carry a device id (an `A` record for an unrelated
-    /// host, for instance) are ignored.
+    /// Early addresses are buffered briefly while awaiting the service target.
     pub fn apply(&mut self, found: &Found) -> Change {
         match found {
+            Found::Withdraw { instance } => crate::wire::did_from_instance(instance)
+                .and_then(|did| self.remove(&did))
+                .map_or(Change::None, |peer| Change::Removed(peer.did)),
             Found::Service { instance } => {
                 let Some(did) = crate::wire::did_from_instance(instance) else {
                     return Change::None;
@@ -165,20 +171,21 @@ impl PeerStore {
                 let Some(did) = crate::wire::did_from_instance(instance) else {
                     return Change::None;
                 };
-                let existed = self.peers.contains_key(&did);
-                let peer = self.entry(did, instance.clone());
-                let changed = peer.host.as_deref() != Some(host) || peer.port != Some(*port);
-                peer.host = Some(host.clone());
-                peer.port = Some(*port);
-                if changed {
-                    if existed {
-                        Change::Updated(did)
-                    } else {
-                        Change::Added(did)
-                    }
-                } else {
-                    Change::None
+                let previous = self.peers.get(&did);
+                let same_host = previous.is_some_and(|peer| peer.host.as_ref() == Some(host));
+                let change = match previous {
+                    Some(peer) if same_host && peer.port == Some(*port) => return Change::None,
+                    Some(_) => Change::Updated(did),
+                    None => Change::Added(did),
+                };
+                if !same_host {
+                    let addresses = self.addresses_for(host);
+                    let peer = self.entry(did, instance.clone());
+                    peer.addresses = addresses;
+                    peer.host = Some(host.clone());
                 }
+                self.entry(did, instance.clone()).port = Some(*port);
+                change
             }
             Found::Txt {
                 instance,
@@ -201,14 +208,30 @@ impl PeerStore {
                     Change::None
                 }
             }
+            Found::WithdrawAddress { host, address } => {
+                self.early_addresses
+                    .retain(|(_, name, ip)| name != host || ip != address);
+                let mut change = Change::None;
+                for peer in self.peers.values_mut() {
+                    if peer.host.as_deref() == Some(host)
+                        && let Ok(index) = peer.addresses.binary_search(address)
+                    {
+                        peer.addresses.remove(index);
+                        change = Change::Updated(peer.did);
+                    }
+                }
+                change
+            }
             Found::Address { host, address } => {
                 // Addresses belong to host names, so attach them to every peer
                 // whose SRV target resolves to this host.
                 let mut change = Change::None;
+                let mut known = false;
                 for peer in self.peers.values_mut() {
                     if peer.host.as_deref() != Some(host.as_str()) {
                         continue;
                     }
+                    known = true;
                     if peer.addresses.contains(address) {
                         continue;
                     }
@@ -216,9 +239,37 @@ impl PeerStore {
                     peer.addresses.sort();
                     change = Change::Updated(peer.did);
                 }
+                if !known {
+                    if self.early_addresses.len() >= 64 {
+                        self.early_addresses.pop_front();
+                    }
+                    self.early_addresses
+                        .push_back((Instant::now(), host.clone(), *address));
+                }
                 change
             }
         }
+    }
+
+    fn addresses_for(&mut self, host: &str) -> Vec<Ipv4Addr> {
+        let mut addresses = self
+            .peers
+            .values()
+            .find(|peer| peer.host.as_deref() == Some(host))
+            .map_or_else(Vec::new, |peer| peer.addresses.clone());
+        self.early_addresses.retain(|(at, name, ip)| {
+            if at.elapsed() > Duration::from_secs(5) {
+                return false;
+            }
+            if name == host {
+                addresses.push(*ip);
+                return false;
+            }
+            true
+        });
+        addresses.sort_unstable();
+        addresses.dedup();
+        addresses
     }
 
     fn entry(&mut self, did: DidShort, instance: String) -> &mut PeerRecord {
@@ -355,5 +406,47 @@ mod tests {
         let did = DidShort::parse("1A2B3C4D").unwrap();
         assert!(store.remove(&did).is_some());
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn early_address_follows_its_host_and_is_forgotten_on_withdrawal() {
+        let mut store = PeerStore::new();
+        let did = DidShort::parse("1A2B3C4D").unwrap();
+        for record in [address(), txt(), target(), service()] {
+            store.apply(&record);
+        }
+        assert!(store.get(&did).unwrap().is_reachable());
+        store.apply(&Found::Target {
+            instance: INSTANCE.into(),
+            host: "new.local".into(),
+            port: 5353,
+        });
+        assert!(!store.get(&did).unwrap().is_reachable());
+        assert_eq!(
+            store.apply(&Found::Withdraw {
+                instance: INSTANCE.into()
+            }),
+            Change::Removed(did)
+        );
+        assert!(store.is_empty());
+        store.apply(&target());
+        assert_eq!(store.get(&did).unwrap().address(), None);
+    }
+
+    #[test]
+    fn a_service_port_is_not_a_link_port() {
+        let mut store = PeerStore::new();
+        let did = DidShort::parse("1A2B3C4D").unwrap();
+        let mut metadata = sample_txt();
+        metadata.advert = Some(mc_proto::discovery::Advert::synthetic(
+            did, [0; 2], "phone", 0,
+        ));
+        store.apply(&target());
+        store.apply(&address());
+        store.apply(&Found::Txt {
+            instance: INSTANCE.into(),
+            txt: metadata,
+        });
+        assert!(!store.get(&did).unwrap().is_reachable());
     }
 }

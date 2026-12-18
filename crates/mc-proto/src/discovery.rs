@@ -310,6 +310,7 @@ impl ComputerAdvert {
             _ => return Err(ComputerAdvertError::NotComputer),
         };
         let records = walk_tlvs(bytes, head_len).map_err(ComputerAdvertError::Tlv)?;
+        computer_link_range(&records)?;
         let mut name = None;
         for record in &records {
             if record.tag == TLV_TAG_NAME {
@@ -337,16 +338,9 @@ impl ComputerAdvert {
     /// Updates the KCP listener port in the computer's capability block.
     pub fn set_link_port(&mut self, port: u16) -> Result<(), ComputerAdvertError> {
         let records = walk_tlvs(&self.tail, 0).map_err(ComputerAdvertError::Tlv)?;
-        let mut replaced = false;
-        if let Some(range) = records
-            .into_iter()
-            .find(|record| record.tag == TLV_TAG_LINK_PORT)
-            .map(|record| record.range)
-        {
+        if let Some(range) = computer_link_range(&records)? {
             self.tail[range].copy_from_slice(&link_port_record(port));
-            replaced = true;
-        }
-        if !replaced {
+        } else {
             push_link_port_tlv(&mut self.tail, port);
         }
         Ok(())
@@ -420,24 +414,35 @@ fn encode_name_value(name: &str) -> (u8, &[u8]) {
     (declared, &raw[..keep])
 }
 
-/// Extracts the listener port from a TLV sequence. A malformed record or an
-/// unexpected shape is `None`, never a guess at some neighbouring field.
-fn tlv_link_port(tail: &[u8]) -> Option<u16> {
-    let records = walk_tlvs(tail, 0).ok()?;
-    let mut port = None;
-    for record in records {
-        if record.tag != TLV_TAG_LINK_PORT {
-            continue;
-        }
-        if port.is_some() {
-            return None;
-        }
-        let [0x01, high, low] = record.value else {
-            return None;
-        };
-        port = Some(u16::from_be_bytes([*high, *low]));
+fn checked_link_record(
+    records: &[Tlv<'_>],
+) -> Result<Option<(std::ops::Range<usize>, u16)>, AdvertError> {
+    let mut ports = records
+        .iter()
+        .filter(|record| record.tag == TLV_TAG_LINK_PORT);
+    let Some(record) = ports.next() else {
+        return Ok(None);
+    };
+    if ports.next().is_some() {
+        return Err(AdvertError::DuplicateTlvTag {
+            tag: TLV_TAG_LINK_PORT,
+        });
     }
-    port
+    let [0x01, high, low] = record.value else {
+        return Err(AdvertError::Tlv(TlvError::MalformedLinkPort));
+    };
+    Ok(Some((
+        record.range.clone(),
+        u16::from_be_bytes([*high, *low]),
+    )))
+}
+
+fn computer_link_range(
+    records: &[Tlv<'_>],
+) -> Result<Option<std::ops::Range<usize>>, ComputerAdvertError> {
+    checked_link_record(records)
+        .map(|record| record.map(|(range, _)| range))
+        .map_err(|_| ComputerAdvertError::Tlv(TlvError::MalformedLinkPort))
 }
 
 /// Extracts the first `0x02` device-name record as UTF-8.
@@ -474,32 +479,12 @@ fn replace_name_tlv(tail: &[u8], name: &str) -> Vec<u8> {
 impl Advert {
     /// Wraps raw advert bytes.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, AdvertError> {
-        if bytes.len() < ADVERT_ACCOUNT_HASH_RANGE.end {
+        let start = Self::tail_start(&bytes);
+        if bytes.len() < start {
             return Err(AdvertError::TooShort(bytes.len()));
         }
-        // Validate the TLV tail once, so malformed broadcasts are rejected at
-        // decode time instead of silently yielding shifted fields later. A
-        // computer advert uses a longer fixed header, so its tail starts later;
-        // the `Advert` itself stays shape-agnostic for devices other than this
-        // local build, which keeps capability bytes opaque.
-        let start = Self::tail_start(&bytes)?;
         let records = walk_tlvs(&bytes, start).map_err(AdvertError::Tlv)?;
-        if records
-            .iter()
-            .filter(|record| record.tag == TLV_TAG_LINK_PORT)
-            .count()
-            > 1
-        {
-            return Err(AdvertError::DuplicateTlvTag {
-                tag: TLV_TAG_LINK_PORT,
-            });
-        }
-        if records
-            .iter()
-            .any(|record| record.tag == TLV_TAG_LINK_PORT && !matches!(record.value, [0x01, _, _]))
-        {
-            return Err(AdvertError::Tlv(TlvError::MalformedLinkPort));
-        }
+        checked_link_record(&records)?;
         if records
             .iter()
             .any(|record| record.tag == TLV_TAG_NAME && std::str::from_utf8(record.value).is_err())
@@ -509,35 +494,10 @@ impl Advert {
         Ok(Self { raw: bytes })
     }
 
-    /// Where the TLV records begin for this payload shape.
-    ///
-    /// Phone adverts start after magic + device id + account hash. Computer
-    /// adverts put device type, reserved bytes and a longer opaque prefix
-    /// before the records, so they use the computer header length.
-    fn tail_start(raw: &[u8]) -> Result<usize, AdvertError> {
-        let (Some(&version), Some(&flag), Some(&device_type)) =
-            (raw.first(), raw.get(1), raw.get(2))
-        else {
-            return Ok(PHONE_HEAD_LEN);
-        };
-        if version == 0x00
-            && matches!(device_type, TYPE_COMPUTER | TYPE_OTHER_PC)
-            && matches!(flag, 0x40 | 0x41)
-        {
-            // What follows the device id (and optional account hash) is a
-            // TLV list whose first observed record is `00 08 d9 25 37 01 03
-            // 00 02`: a normal 9-byte record, not an extra reserved pair.
-            let head_len = if flag == 0x41 {
-                ComputerAdvert::ACCOUNT_HEAD_LEN
-            } else {
-                ComputerAdvert::HEAD_LEN
-            };
-            if raw.len() < head_len {
-                return Err(AdvertError::TooShort(raw.len()));
-            }
-            Ok(head_len)
-        } else {
-            Ok(PHONE_HEAD_LEN)
+    fn tail_start(raw: &[u8]) -> usize {
+        match raw {
+            [0x00, 0x40, TYPE_COMPUTER | TYPE_OTHER_PC, ..] => ComputerAdvert::HEAD_LEN,
+            _ => PHONE_HEAD_LEN,
         }
     }
 
@@ -579,14 +539,17 @@ impl Advert {
     ///
     /// Carries over every record after the device id/account hash, including
     /// unknown trailing records, and replaces only the device id, the account
-    /// hash and the `0x02` device-name TLV in place.
+    /// hash (when present) and the `0x02` device-name TLV in place.
     #[must_use]
     pub fn rebadge(&self, did: crate::did::DidShort, account_hash: [u8; 2], model: &str) -> Self {
-        let tail = replace_name_tlv(&self.raw[PHONE_HEAD_LEN..], model);
-        let mut raw = Vec::with_capacity(PHONE_HEAD_LEN + tail.len());
-        raw.extend_from_slice(&self.raw[..PHONE_HEAD_LEN]);
+        let head = Self::tail_start(&self.raw);
+        let tail = replace_name_tlv(&self.raw[head..], model);
+        let mut raw = Vec::with_capacity(head + tail.len());
+        raw.extend_from_slice(&self.raw[..head]);
         raw[ADVERT_DID_RANGE].copy_from_slice(did.as_bytes());
-        raw[ADVERT_ACCOUNT_HASH_RANGE].copy_from_slice(&account_hash);
+        if let Some(hash) = raw.get_mut(ADVERT_ACCOUNT_HASH_RANGE) {
+            hash.copy_from_slice(&account_hash);
+        }
         raw.extend_from_slice(&tail);
         Self { raw }
     }
@@ -605,10 +568,8 @@ impl Advert {
     /// and ROMs. Returns `None` when the record is absent, malformed or zero.
     #[must_use]
     pub fn link_port(&self) -> Option<u16> {
-        let start = Self::tail_start(&self.raw).ok()?;
-        let port = tlv_link_port(&self.raw[start..]);
-        // Port 0 is not something a peer listens on; treat it as absent.
-        port.filter(|port| *port != 0)
+        let (_, port) = checked_link_record(&self.open().ok()?).ok()??;
+        (port != 0).then_some(port)
     }
 
     /// The device id carried in the advert.
@@ -620,9 +581,12 @@ impl Advert {
     }
 
     /// The two-byte account hash: the same value the phone and this Mac share
-    /// when both are signed in to one Xiaomi account.
+    /// when both are signed in to one Xiaomi account. Accountless computers return zeroes.
     #[must_use]
     pub fn account_hash(&self) -> [u8; 2] {
+        if Self::tail_start(&self.raw) == ComputerAdvert::HEAD_LEN {
+            return [0; 2];
+        }
         [
             self.raw[ADVERT_ACCOUNT_HASH_RANGE.start],
             self.raw[ADVERT_ACCOUNT_HASH_RANGE.end - 1],
@@ -634,13 +598,13 @@ impl Advert {
     /// after the name are supported.
     #[must_use]
     pub fn model_name(&self) -> Option<&str> {
-        let start = Self::tail_start(&self.raw).ok()?;
+        let start = Self::tail_start(&self.raw);
         tlv_model_name(&self.raw[start..])
     }
 
     /// Checks whether this advert is structurally valid and what is wrong if not.
     pub fn open(&self) -> Result<Vec<Tlv<'_>>, TlvError> {
-        let start = Self::tail_start(&self.raw).map_err(|_| TlvError::Truncated)?;
+        let start = Self::tail_start(&self.raw);
         walk_tlvs(&self.raw, start)
     }
 }
@@ -1285,5 +1249,41 @@ mod tests {
         let mut truncated = raw.clone();
         truncated.pop();
         assert!(ComputerAdvert::parse(&truncated).is_err());
+    }
+
+    #[test]
+    fn accountless_rebadge_preserves_first_tlv_and_trailing_capabilities() {
+        let did = crate::did::DidShort::from_bytes([1; 4]);
+        let other = crate::did::DidShort::from_bytes([2; 4]);
+        for kind in [TYPE_COMPUTER, TYPE_OTHER_PC] {
+            let mut source = ComputerAdvert::without_account(did, "host", 4242);
+            source.device_type = kind;
+            source.tail.extend_from_slice(&[0x7e, 1, 0xff]);
+            let bytes = source.rebadge(did, "host");
+            let advert = Advert::from_bytes(bytes).unwrap();
+            assert_eq!(advert.account_hash(), [0; 2]);
+            let updated = advert.rebadge(other, [0xaa, 0xbb], "电脑");
+            assert_eq!(updated.as_bytes(), source.rebadge(other, "电脑"));
+            assert_eq!(updated.link_port(), Some(4242));
+            assert_eq!(updated.account_hash(), [0; 2]);
+            assert_eq!(updated.model_name(), Some("电脑"));
+        }
+    }
+
+    #[test]
+    fn computer_rejects_invalid_or_ambiguous_ports_before_patching() {
+        let did = crate::did::DidShort::from_bytes([1; 4]);
+        for bad in [
+            &[10, 1, 1][..],
+            &[10, 3, 2, 0, 1],
+            &[10, 3, 1, 0, 1, 10, 3, 1, 0, 2],
+        ] {
+            let mut advert = ComputerAdvert::without_account(did, "x", 4242);
+            advert.tail = [bad, &[2, 1, b'x']].concat();
+            let bytes = advert.rebadge(did, "x");
+            assert!(ComputerAdvert::parse(&bytes).is_err());
+            assert!(advert.set_link_port(1).is_err());
+            assert_eq!(advert.rebadge(did, "x"), bytes);
+        }
     }
 }

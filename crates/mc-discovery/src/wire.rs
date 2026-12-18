@@ -8,7 +8,7 @@
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 
-use hickory_proto::op::{Message, Query};
+use hickory_proto::op::{Message, MessageType, Query};
 use hickory_proto::rr::rdata::{PTR, SRV, TXT};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use mc_proto::did::DidShort;
@@ -25,6 +25,11 @@ pub enum Found {
     /// A peer publishes the lyra service type.
     Service {
         /// The instance name, e.g. `1A2B3C4D._lyra-mdns._udp.local.`
+        instance: String,
+    },
+    /// The service withdrew its PTR record.
+    Withdraw {
+        /// The instance that went away.
         instance: String,
     },
     /// A peer answered with its host and port.
@@ -48,6 +53,13 @@ pub enum Found {
         /// Host name.
         host: String,
         /// The address.
+        address: Ipv4Addr,
+    },
+    /// A host withdrew one IPv4 address.
+    WithdrawAddress {
+        /// Host name.
+        host: String,
+        /// The withdrawn address.
         address: Ipv4Addr,
     },
 }
@@ -97,10 +109,26 @@ pub fn service_name() -> Name {
 /// puts the `PTR` in the answer section and everything else in additionals.
 #[must_use]
 pub fn read(message: &Message) -> Vec<Found> {
+    if message.metadata.message_type != MessageType::Response {
+        return Vec::new();
+    }
     let mut found = Vec::new();
     let service = normalise(&service_name());
     for record in message.answers.iter().chain(&message.additionals) {
         let owner = normalise(&record.name);
+        if record.ttl == 0 {
+            match &record.data {
+                RData::PTR(target) if owner == service => found.push(Found::Withdraw {
+                    instance: normalise(&target.0),
+                }),
+                RData::A(a) => found.push(Found::WithdrawAddress {
+                    host: owner,
+                    address: a.0,
+                }),
+                _ => {}
+            }
+            continue;
+        }
         match &record.data {
             RData::PTR(target) => {
                 if owner == service {
@@ -213,7 +241,7 @@ pub fn normalise(name: &Name) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::op::{MessageType, OpCode};
+    use hickory_proto::op::OpCode;
     use mc_proto::discovery::{
         TXT_KEY_APP_DATA, TXT_KEY_CAPABILITY_HASH, TXT_KEY_DEBUG_INFO, TXT_KEY_MEDIUM_TYPE,
         TXT_KEY_TIMESTAMP,
@@ -454,5 +482,35 @@ mod tests {
         assert_eq!(lower.to_text(), "1A2B3C4D");
         assert!(did_from_instance("not-a-did._lyra-mdns._udp.local.").is_none());
         assert!(did_from_instance("1A2B3C4D._other._udp.local.").is_none());
+    }
+
+    #[test]
+    fn known_answers_in_queries_cannot_restore_withdrawn_addresses() {
+        let host = Name::from_str("1a2b3c4d.local.").unwrap();
+        let mut message = query(&host, RecordType::A);
+        message.add_answer(a_record(host, Ipv4Addr::LOCALHOST, RECORD_TTL));
+        assert_eq!(read(&message), Vec::<Found>::new());
+    }
+
+    #[test]
+    fn goodbye_cannot_recreate_a_peer_from_the_additional_records() {
+        let instance = instance_name();
+        let host = Name::from_str("1a2b3c4d.local.").unwrap();
+        let mut message = response();
+        message.add_answer(ptr_record(instance.clone(), 0));
+        message.add_additional(srv_record(instance.clone(), host.clone(), 5353, 0));
+        message.add_additional(a_record(host.clone(), Ipv4Addr::LOCALHOST, 0));
+        assert_eq!(
+            read(&message),
+            vec![
+                Found::Withdraw {
+                    instance: normalise(&instance)
+                },
+                Found::WithdrawAddress {
+                    host: normalise(&host),
+                    address: Ipv4Addr::LOCALHOST,
+                }
+            ]
+        );
     }
 }

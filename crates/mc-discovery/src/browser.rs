@@ -162,6 +162,14 @@ impl Browser {
     }
 
     fn process_datagram(&mut self, packet: &[u8]) -> Vec<Change> {
+        Self::apply_datagram(&mut self.store, &mut self.pending, packet)
+    }
+
+    fn apply_datagram(
+        store: &mut PeerStore,
+        pending: &mut Vec<Name>,
+        packet: &[u8],
+    ) -> Vec<Change> {
         let mut changes = Vec::new();
         let Ok(message) = Message::from_vec(packet) else {
             // Malformed or non-DNS traffic on the group is not our problem.
@@ -172,8 +180,11 @@ impl Browser {
         for found in wire::read(&message) {
             if let wire::Found::Service { instance } = &found {
                 seen_services.push(instance.clone());
+            } else if let wire::Found::Withdraw { instance } = &found {
+                seen_services.retain(|name| name != instance);
+                pending.retain(|name| wire::normalise(name) != *instance);
             }
-            let change = self.store.apply(&found);
+            let change = store.apply(&found);
             if change != Change::None {
                 changes.push(change);
             }
@@ -181,13 +192,13 @@ impl Browser {
 
         for instance in seen_services {
             let already_resolved = crate::wire::did_from_instance(&instance)
-                .and_then(|did| self.store.get(&did))
+                .and_then(|did| store.get(&did))
                 .is_some_and(crate::peer::PeerRecord::is_reachable);
             if !already_resolved
                 && let Ok(name) = Name::from_str(&instance)
-                && !self.pending.contains(&name)
+                && !pending.contains(&name)
             {
-                self.pending.push(name);
+                pending.push(name);
             }
         }
         changes
@@ -213,6 +224,67 @@ fn encode(message: &Message) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_goodbyes_clear_early_and_resolved_addresses() {
+        use mc_proto::discovery::{ADVERTISED_PORT, Advert, TxtRecord};
+        use std::net::Ipv4Addr;
+
+        let did = DidShort::from_bytes([1, 2, 3, 4]);
+        let instance = Name::from_str(&did.mdns_instance()).unwrap();
+        let host = Name::from_str(&did.mdns_hostname()).unwrap();
+        let old = Ipv4Addr::new(192, 0, 2, 1);
+        let current = Ipv4Addr::new(192, 0, 2, 2);
+        let txt = TxtRecord {
+            advert: Some(Advert::synthetic(did, [0; 2], "Android Emulator", 4242)),
+            ..TxtRecord::default()
+        };
+        let mut store = PeerStore::new();
+        let mut pending = Vec::new();
+        let apply = |store: &mut PeerStore, pending: &mut Vec<Name>, record| {
+            let mut message = Message::response(0, hickory_proto::op::OpCode::Query);
+            message.add_answer(record);
+            Browser::apply_datagram(store, pending, &encode(&message).unwrap())
+        };
+
+        for record in [
+            wire::a_record(host.clone(), old, wire::RECORD_TTL),
+            wire::a_record(host.clone(), current, wire::RECORD_TTL),
+            wire::a_record(host.clone(), old, 0),
+            wire::txt_record(instance.clone(), &txt, wire::RECORD_TTL),
+            wire::srv_record(
+                instance.clone(),
+                host.clone(),
+                ADVERTISED_PORT,
+                wire::RECORD_TTL,
+            ),
+            wire::ptr_record(instance.clone(), wire::RECORD_TTL),
+        ] {
+            apply(&mut store, &mut pending, record);
+        }
+        let peer = store.get(&did).unwrap();
+        assert_eq!(peer.addresses, [current]);
+        assert!(peer.is_reachable());
+        assert_eq!(pending, Vec::<Name>::new());
+
+        assert_eq!(
+            apply(&mut store, &mut pending, wire::a_record(host, current, 0)),
+            [Change::Updated(did)]
+        );
+        assert!(!store.get(&did).unwrap().is_reachable());
+        apply(
+            &mut store,
+            &mut pending,
+            wire::ptr_record(instance.clone(), wire::RECORD_TTL),
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            apply(&mut store, &mut pending, wire::ptr_record(instance, 0)),
+            [Change::Removed(did)]
+        );
+        assert!(store.is_empty());
+        assert_eq!(pending, Vec::<Name>::new());
+    }
 
     #[test]
     fn browser_binds_and_reports_a_service_name() {
