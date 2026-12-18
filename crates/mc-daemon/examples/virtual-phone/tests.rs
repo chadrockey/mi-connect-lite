@@ -65,3 +65,5 @@ fn native_client_streams_controls_and_reconnects_without_an_account() {
         assert_eq!(phone.control.local_addr().unwrap(), addr);
     }
 }
+
+mod avd;

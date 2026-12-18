@@ -1,4 +1,5 @@
 //! Loopback virtual phone for testing the native casting client.
+mod adb;
 mod control;
 mod input;
 mod wfd;
@@ -176,9 +177,14 @@ fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [arg] if arg == "--fixture" => serve(Fixture::default(), "fixture", "Test Phone"),
+        [arg, serial] if arg == "--adb" => {
+            let device = adb::Device::new(serial)?;
+            let avd = device.avd_name()?;
+            serve(device, &format!("avd/{avd}"), "Android Emulator")
+        }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: virtual-phone --fixture",
+            "usage: virtual-phone --fixture | --adb emulator-PORT",
         )),
     }
 }

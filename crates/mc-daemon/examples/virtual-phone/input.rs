@@ -190,4 +190,44 @@ mod tests {
             assert_eq!(send(raw), None);
         }
     }
+
+    #[test]
+    fn mouse_wheel_and_navigation_use_screen_coordinates() {
+        use mc_mirror::wire::{CommandType, MouseAction, ProtoCommand, ProtoMouse};
+        let mut input = Input::default();
+        let wheel = ProtoMouse {
+            session_id: 1,
+            screen_id: 1,
+            action: MouseAction::WheelBackward,
+            state: 0,
+            x: 123,
+            y: 250,
+            scroll_delta: -2,
+            event_time: 0,
+        }
+        .encode();
+        assert_eq!(
+            input.decode(MSG_MOUSE, &wheel, (240, 432)).unwrap(),
+            ["input", "swipe", "123", "250", "123", "186", "150"]
+        );
+        for (command_type, code) in [
+            (CommandType::Home, "3"),
+            (CommandType::Back, "4"),
+            (CommandType::Menu, "187"),
+        ] {
+            let nav = |down| {
+                ProtoCommand {
+                    screen_id: 1,
+                    command_type,
+                    down,
+                }
+                .encode()
+            };
+            assert_eq!(
+                input.decode(MSG_COMMAND, &nav(true), (240, 432)).unwrap(),
+                ["input", "keyevent", code]
+            );
+            assert_eq!(input.decode(MSG_COMMAND, &nav(false), (240, 432)), None);
+        }
+    }
 }
