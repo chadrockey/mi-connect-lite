@@ -3,6 +3,8 @@ mod adb;
 #[cfg(target_os = "macos")]
 mod bonjour;
 mod control;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod grpc;
 mod input;
 mod wfd;
 
@@ -20,12 +22,28 @@ const FRAMES: [&[u8]; 2] = [
     include_bytes!("fixture/b.h264"),
 ];
 
+enum Media {
+    Video {
+        annex_b: Vec<u8>,
+        pts: u64,
+    },
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    Audio {
+        pcm: Vec<u8>,
+        pts: u64,
+    },
+}
+
 trait Source {
+    fn audio(&self) -> bool {
+        false
+    }
+
     fn size(&self) -> (u32, u32);
-    fn start(&mut self) -> io::Result<()>;
-    fn poll(&mut self) -> io::Result<Option<Vec<u8>>>;
+    fn start(&mut self, audio: bool) -> io::Result<()>;
+    fn poll(&mut self, pts: u64) -> io::Result<Option<Media>>;
     fn keyframe(&mut self);
-    fn input(&mut self, args: Vec<String>, wheel: bool);
+    fn input(&mut self, event: input::Event);
     fn stop(&mut self);
 }
 
@@ -41,26 +59,29 @@ impl Source for Fixture {
         (240, 432)
     }
 
-    fn start(&mut self) -> io::Result<()> {
+    fn start(&mut self, _audio: bool) -> io::Result<()> {
         self.frame = 0;
         self.keyframe();
         Ok(())
     }
 
-    fn poll(&mut self) -> io::Result<Option<Vec<u8>>> {
+    fn poll(&mut self, pts: u64) -> io::Result<Option<Media>> {
         if self.next.is_some_and(|next| next > Instant::now()) {
             return Ok(None);
         }
         let picture = FRAMES[self.frame].to_vec();
         self.frame = (self.frame + 1) % FRAMES.len();
         self.next = Some(Instant::now() + Duration::from_millis(500));
-        Ok(Some(picture))
+        Ok(Some(Media::Video {
+            annex_b: picture,
+            pts,
+        }))
     }
 
     fn keyframe(&mut self) {
         self.next = None;
     }
-    fn input(&mut self, _args: Vec<String>, _wheel: bool) {
+    fn input(&mut self, _event: input::Event) {
         self.events += 1;
         self.keyframe();
     }
@@ -73,7 +94,6 @@ struct Phone<S: Source> {
     control: control::Server,
     wfd: wfd::Server,
     source: S,
-    input: input::Input,
     opened: Option<Instant>,
     playing: Option<Instant>,
 }
@@ -82,12 +102,19 @@ impl<S: Source> Phone<S> {
     fn bind(did: DidShort, name: &str, source: S) -> io::Result<Self> {
         Ok(Self {
             control: control::Server::bind(did, name)?,
-            wfd: wfd::Server::bind()?,
+            wfd: Self::listener(source.audio())?,
             source,
-            input: input::Input::default(),
             opened: None,
             playing: None,
         })
+    }
+
+    fn listener(audio: bool) -> io::Result<wfd::Server> {
+        if audio {
+            wfd::Server::bind_with_audio(true)
+        } else {
+            wfd::Server::bind()
+        }
     }
 
     fn shutdown(&mut self) {
@@ -96,12 +123,11 @@ impl<S: Source> Phone<S> {
         self.source.stop();
         self.opened = None;
         self.playing = None;
-        self.input = input::Input::default();
     }
 
     fn close(&mut self) -> io::Result<()> {
         self.shutdown();
-        self.wfd = wfd::Server::bind()?;
+        self.wfd = Self::listener(self.source.audio())?;
         Ok(())
     }
 
@@ -111,8 +137,8 @@ impl<S: Source> Phone<S> {
             match event {
                 control::Event::Open => self.opened = Some(Instant::now()),
                 control::Event::Input(kind, body) => {
-                    if let Some((args, wheel)) = self.input.decode(kind, &body, size) {
-                        self.source.input(args, wheel);
+                    if let Some(input) = input::decode(kind, &body, size) {
+                        self.source.input(input);
                     }
                 }
                 control::Event::Close => self.close()?,
@@ -123,7 +149,7 @@ impl<S: Source> Phone<S> {
                 self.close()?;
             } else if let Err(error) = self.video() {
                 self.close()?;
-                eprintln!("video session ended: {error}");
+                eprintln!("mirror session ended: {error}");
             }
         }
         Ok(())
@@ -133,7 +159,7 @@ impl<S: Source> Phone<S> {
         for event in self.wfd.poll()? {
             match event {
                 wfd::Event::Play => {
-                    self.source.start()?;
+                    self.source.start(self.wfd.audio_enabled())?;
                     self.playing = Some(Instant::now());
                 }
                 wfd::Event::Keyframe => self.source.keyframe(),
@@ -141,15 +167,11 @@ impl<S: Source> Phone<S> {
             }
         }
         if let Some(start) = self.playing {
-            let size = self.source.size();
-            let frame = self.source.poll()?;
-            if size != self.source.size() {
-                self.input = input::Input::default();
-            }
-            if let Some(frame) = frame {
-                let pts = start.elapsed().as_micros() * 9 / 100;
-                self.wfd
-                    .send(&frame, u64::try_from(pts).unwrap_or(u64::MAX))?;
+            let pts = u64::try_from(start.elapsed().as_micros() * 9 / 100).unwrap_or(u64::MAX);
+            match self.source.poll(pts)? {
+                Some(Media::Video { annex_b, pts }) => self.wfd.send(&annex_b, pts)?,
+                Some(Media::Audio { pcm, pts }) => self.wfd.send_audio(&pcm, pts)?,
+                None => {}
             }
         }
         Ok(())
@@ -199,7 +221,7 @@ fn serve(source: impl Source, id: &str, name: &str, publish: bool) -> io::Result
     Ok(())
 }
 
-const USAGE: &str = "usage: virtual-phone (--fixture | --adb emulator-PORT) [--bonjour]\n       virtual-phone --discover (macOS only)";
+const USAGE: &str = "usage: virtual-phone (--fixture | --grpc emulator-PORT | --adb emulator-PORT) [--bonjour]\n       virtual-phone --discover (macOS only)\n       --grpc requires macOS or Windows and an authorized running AVD";
 
 fn main() -> io::Result<()> {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
@@ -209,6 +231,12 @@ fn main() -> io::Result<()> {
     }
     match args.as_slice() {
         [arg] if arg == "--fixture" => serve(Fixture::default(), "fixture", "Test Phone", publish),
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        [arg, serial] if arg == "--grpc" => {
+            let device = grpc::Device::new(serial)?;
+            let id = format!("avd/{}", device.avd_name());
+            serve(device, &id, "Android Emulator", publish)
+        }
         [arg, serial] if arg == "--adb" => {
             let device = adb::Device::new(serial)?;
             let id = format!("avd/{}", device.avd_name());

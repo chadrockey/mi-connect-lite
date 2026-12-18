@@ -1,4 +1,5 @@
 mod annex_b;
+mod gesture;
 mod requests;
 
 use std::io::{self, Read};
@@ -9,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::Source;
+use super::{Media, Source, input};
 use annex_b::Frames;
 use requests::{Pending, Requests, Signals};
 
@@ -34,6 +35,7 @@ struct Stream {
     signals: Arc<Signals>,
     worker: JoinHandle<()>,
     frames: Frames,
+    input: gesture::Input,
     last_data: Instant,
 }
 
@@ -143,7 +145,7 @@ impl Source for Device {
         self.size
     }
 
-    fn start(&mut self) -> io::Result<()> {
+    fn start(&mut self, _audio: bool) -> io::Result<()> {
         if self.stream.is_some() {
             return Ok(());
         }
@@ -164,13 +166,16 @@ impl Source for Device {
             signals,
             worker,
             frames: Frames::default(),
+            input: gesture::Input::default(),
             last_data: Instant::now(),
         });
         Ok(())
     }
 
-    fn input(&mut self, args: Vec<String>, wheel: bool) {
-        if let Some(stream) = &mut self.stream {
+    fn input(&mut self, event: input::Event) {
+        if let Some(stream) = &mut self.stream
+            && let Some((args, wheel)) = stream.input.command(event, self.size)
+        {
             stream.requests.push(self.size, args, wheel);
         }
     }
@@ -181,18 +186,22 @@ impl Source for Device {
         }
     }
 
-    fn poll(&mut self) -> io::Result<Option<Vec<u8>>> {
+    fn poll(&mut self, pts: u64) -> io::Result<Option<Media>> {
         let Some(stream) = &mut self.stream else {
             return Ok(None);
         };
         for _ in 0..16 {
             if let Some(frame) = stream.frames.next(false) {
-                return Ok(Some(frame));
+                return Ok(Some(Media::Video {
+                    annex_b: frame,
+                    pts,
+                }));
             }
             match stream.video.try_recv() {
                 Ok(Video::Reset(size)) => {
                     self.size = size;
                     stream.frames = Frames::default();
+                    stream.input = gesture::Input::default();
                 }
                 Ok(Video::Data(bytes)) => {
                     stream.frames.push(&bytes)?;
@@ -202,7 +211,8 @@ impl Source for Device {
                 Err(TryRecvError::Empty) => {
                     return Ok(stream
                         .frames
-                        .next(stream.last_data.elapsed() >= Duration::from_millis(100)));
+                        .next(stream.last_data.elapsed() >= Duration::from_millis(100))
+                        .map(|annex_b| Media::Video { annex_b, pts }));
                 }
                 Err(TryRecvError::Disconnected) => {
                     return Err(io::Error::other("adb capture stopped"));
