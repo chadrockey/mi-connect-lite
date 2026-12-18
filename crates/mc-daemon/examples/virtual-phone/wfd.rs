@@ -19,6 +19,7 @@ pub(super) enum Event {
 pub(super) struct Server {
     listener: TcpListener,
     port: u16,
+    audio: bool,
     peer: Option<Peer>,
 }
 
@@ -29,8 +30,22 @@ impl Server {
         Ok(Self {
             port: listener.local_addr()?.port(),
             listener,
+            audio: false,
             peer: None,
         })
+    }
+
+    pub(super) fn bind_with_audio(audio: bool) -> io::Result<Self> {
+        Ok(Self {
+            audio,
+            ..Self::bind()?
+        })
+    }
+
+    pub(super) fn audio_enabled(&self) -> bool {
+        self.peer
+            .as_ref()
+            .is_some_and(|peer| peer.phase == Phase::Playing && peer.rtp.audio_enabled())
     }
 
     pub(super) fn port(&self) -> u16 {
@@ -40,7 +55,7 @@ impl Server {
     pub(super) fn poll(&mut self) -> io::Result<Vec<Event>> {
         if self.peer.is_none() {
             match self.listener.accept() {
-                Ok((stream, _)) => self.peer = Some(Peer::new(stream)?),
+                Ok((stream, _)) => self.peer = Some(Peer::new(stream, self.audio)?),
                 Err(err) if err.kind() == ErrorKind::WouldBlock => return Ok(Vec::new()),
                 Err(err) => return Err(err),
             }
@@ -56,7 +71,17 @@ impl Server {
         if let Some(peer) = &mut self.peer
             && peer.phase == Phase::Playing
         {
-            peer.send(annex_b, pts_90k)?;
+            peer.send(Media::Video(annex_b), pts_90k)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn send_audio(&mut self, pcm_le: &[u8], pts_90k: u64) -> io::Result<()> {
+        if let Some(peer) = &mut self.peer
+            && peer.phase == Phase::Playing
+            && peer.rtp.audio_enabled()
+        {
+            peer.send(Media::Audio(pcm_le), pts_90k)?;
         }
         Ok(())
     }
@@ -71,6 +96,12 @@ impl Server {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Media<'a> {
+    Video(&'a [u8]),
+    Audio(&'a [u8]),
+}
+
 #[derive(PartialEq, Eq)]
 enum Phase {
     Options,
@@ -83,17 +114,18 @@ enum Phase {
 
 struct Peer {
     tcp: TcpStream,
-    udp: Option<UdpSocket>,
+    udp: Option<UdpOutput>,
     incoming: Vec<u8>,
     outgoing: VecDeque<u8>,
     phase: Phase,
     deadline: Instant,
-    first_idr: bool,
+    request_audio: bool,
+    startup_idr: Option<(u32, Instant)>,
     rtp: rtp::Packetizer,
 }
 
 impl Peer {
-    fn new(tcp: TcpStream) -> io::Result<Self> {
+    fn new(tcp: TcpStream, request_audio: bool) -> io::Result<Self> {
         tcp.set_nonblocking(true)?;
         tcp.set_nodelay(true)?;
         Ok(Self {
@@ -105,7 +137,8 @@ impl Peer {
             ),
             phase: Phase::Options,
             deadline: Instant::now() + Duration::from_secs(10),
-            first_idr: true,
+            request_audio,
+            startup_idr: None,
             rtp: rtp::Packetizer::default(),
         })
     }
@@ -118,6 +151,11 @@ impl Peer {
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                 Err(err) => return Err(err),
             };
+        }
+        if self.phase == Phase::Playing
+            && let Some(udp) = &mut self.udp
+        {
+            udp.flush()?;
         }
         Ok(())
     }
@@ -170,7 +208,11 @@ impl Peer {
                     self.request(
                         "GET_PARAMETER",
                         2,
-                        "wfd_video_formats\r\nwfd_client_rtp_ports\r\n",
+                        if self.request_audio {
+                            "wfd_video_formats\r\nwfd_client_rtp_ports\r\nwfd_audio_codecs\r\n"
+                        } else {
+                            "wfd_video_formats\r\nwfd_client_rtp_ports\r\n"
+                        },
                     );
                     self.phase = Phase::Capabilities;
                 }
@@ -178,8 +220,14 @@ impl Peer {
             "RTSP/1.0" => {
                 if self.phase == Phase::Capabilities && msg.cseq == 2 {
                     let addr = self.tcp.local_addr()?;
+                    let audio = if self.request_audio && supports_lpcm(&msg.body) {
+                        self.rtp.enable_audio();
+                        "wfd_audio_codecs: LPCM 00000002 00\r\n"
+                    } else {
+                        ""
+                    };
                     self.request("SET_PARAMETER", 3, &format!(
-                        "wfd_presentation_URL: rtsp://{addr}/wfd1.0/streamid=0 none\r\nwfd_trigger_method: SETUP\r\n"
+                        "{audio}wfd_presentation_URL: rtsp://{addr}/wfd1.0/streamid=0 none\r\nwfd_trigger_method: SETUP\r\n"
                     ));
                     self.phase = Phase::Setup;
                 }
@@ -198,7 +246,7 @@ impl Peer {
                     udp.connect((Ipv4Addr::LOCALHOST, port))?;
                     udp.set_nonblocking(true)?;
                     write!(headers, ";server_port={}", udp.local_addr()?.port()).unwrap();
-                    self.udp = Some(udp);
+                    self.udp = Some(UdpOutput::new(udp));
                 } else if transport != "RTP/AVP/TCP;interleaved=0-1" {
                     return Err(ErrorKind::InvalidData.into());
                 }
@@ -209,15 +257,18 @@ impl Peer {
             "PLAY" if self.phase == Phase::Play => {
                 self.respond(msg.cseq, "Session: 1\r\n");
                 self.phase = Phase::Playing;
+                self.startup_idr = Some((msg.cseq.wrapping_add(1), Instant::now()));
                 events.push(Event::Play);
             }
             "SET_PARAMETER" | "GET_PARAMETER" => {
                 self.respond(msg.cseq, "Session: 1\r\n");
                 if self.phase == Phase::Playing && msg.body.trim() == "wfd_idr_request" {
-                    if !self.first_idr && !events.contains(&Event::Keyframe) {
+                    let automatic = self.startup_idr.take().is_some_and(|(seq, at)| {
+                        msg.cseq == seq && at.elapsed() < Duration::from_millis(250)
+                    });
+                    if !automatic && !events.contains(&Event::Keyframe) {
                         events.push(Event::Keyframe);
                     }
-                    self.first_idr = false;
                 }
             }
             "TEARDOWN" => {
@@ -230,22 +281,89 @@ impl Peer {
         Ok(())
     }
 
-    fn send(&mut self, annex_b: &[u8], pts: u64) -> io::Result<()> {
-        if self.outgoing.len() > 4 * 1024 * 1024 {
-            return Err(ErrorKind::WouldBlock.into());
-        }
-        self.rtp.send(annex_b, pts, |packet| {
-            if let Some(udp) = &self.udp {
-                udp.send(packet)?;
+    fn send(&mut self, media: Media<'_>, pts: u64) -> io::Result<()> {
+        let emit = |packet: &[u8]| {
+            if let Some(udp) = &mut self.udp {
+                udp.queue(packet)?;
             } else {
+                if self.outgoing.len() > 4 * 1024 * 1024 {
+                    return Err(ErrorKind::WouldBlock.into());
+                }
                 self.outgoing.extend([b'$', 0]);
                 self.outgoing
                     .extend(u16::try_from(packet.len()).unwrap().to_be_bytes());
                 self.outgoing.extend(packet);
             }
             Ok(())
-        })?;
+        };
+        match media {
+            Media::Video(frame) => self.rtp.send(frame, pts, emit)?,
+            Media::Audio(pcm) => self.rtp.send_audio(pcm, pts, emit)?,
+        }
         self.flush()
+    }
+}
+
+fn supports_lpcm(body: &str) -> bool {
+    body.lines().any(|line| {
+        let Some((key, codecs)) = line.split_once(':') else {
+            return false;
+        };
+        key.trim().eq_ignore_ascii_case("wfd_audio_codecs")
+            && codecs.split(',').any(|codec| {
+                let mut fields = codec.split_whitespace();
+                fields
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("LPCM"))
+                    && fields
+                        .next()
+                        .and_then(|mask| u32::from_str_radix(mask, 16).ok())
+                        .is_some_and(|mask| mask & 2 != 0)
+            })
+    })
+}
+
+struct UdpOutput {
+    socket: UdpSocket,
+    pending: VecDeque<Vec<u8>>,
+    next_burst: Instant,
+}
+
+impl UdpOutput {
+    fn new(socket: UdpSocket) -> Self {
+        Self {
+            socket,
+            pending: VecDeque::new(),
+            next_burst: Instant::now(),
+        }
+    }
+
+    fn queue(&mut self, packet: &[u8]) -> io::Result<()> {
+        if self.pending.len() >= 3072 {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        self.pending.push_back(packet.to_vec());
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() || Instant::now() < self.next_burst {
+            return Ok(());
+        }
+        for _ in 0..32 {
+            let Some(packet) = self.pending.front() else {
+                break;
+            };
+            match self.socket.send(packet) {
+                Ok(_) => {
+                    self.pending.pop_front();
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err),
+            }
+        }
+        self.next_burst = Instant::now() + Duration::from_millis(1);
+        Ok(())
     }
 }
 
