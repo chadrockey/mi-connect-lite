@@ -67,15 +67,24 @@ impl Actions {
                 }
             }
             Event::Text(text) => {
-                client
-                    .send(
-                        "sendKey",
-                        proto::Key {
-                            text,
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
+                // sendKey expands text into individual events in a bounded guest queue.
+                // Pace larger commits without splitting a UTF-8 character.
+                let mut chars = text.chars().peekable();
+                while chars.peek().is_some() {
+                    let chunk = chars.by_ref().take(6).collect();
+                    client
+                        .send(
+                            "sendKey",
+                            proto::Key {
+                                text: chunk,
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                    if chars.peek().is_some() {
+                        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                    }
+                }
             }
         }
         Ok(())

@@ -71,3 +71,5 @@ fn native_client_streams_controls_and_reconnects_without_an_account() {
 }
 
 mod avd;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod grpc_avd;
