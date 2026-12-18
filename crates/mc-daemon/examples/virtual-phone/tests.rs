@@ -32,6 +32,10 @@ fn pump<S: Source>(phone: &mut Phone<S>, mut ready: impl FnMut(&Phone<S>) -> boo
 fn native_client_streams_controls_and_reconnects_without_an_account() {
     let mut phone = Phone::bind(identity("fixture"), "Test Phone", Fixture::default()).unwrap();
     let addr = phone.control.local_addr().unwrap();
+    let old_port = phone.wfd.port();
+    drop(std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, old_port)).unwrap());
+    phone.close().unwrap();
+    assert_ne!(old_port, phone.wfd.port());
     for session in 1..=2 {
         let (tx, rx) = mpsc::channel();
         let mut client = MirrorController::start(

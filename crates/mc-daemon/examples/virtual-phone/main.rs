@@ -25,7 +25,7 @@ trait Source {
     fn start(&mut self) -> io::Result<()>;
     fn poll(&mut self) -> io::Result<Option<Vec<u8>>>;
     fn keyframe(&mut self);
-    fn input(&mut self, args: Vec<String>);
+    fn input(&mut self, args: Vec<String>, wheel: bool);
     fn stop(&mut self);
 }
 
@@ -60,7 +60,7 @@ impl Source for Fixture {
     fn keyframe(&mut self) {
         self.next = None;
     }
-    fn input(&mut self, _args: Vec<String>) {
+    fn input(&mut self, _args: Vec<String>, _wheel: bool) {
         self.events += 1;
         self.keyframe();
     }
@@ -90,7 +90,7 @@ impl<S: Source> Phone<S> {
         })
     }
 
-    fn close(&mut self) {
+    fn shutdown(&mut self) {
         self.control.disconnect();
         self.wfd.disconnect();
         self.source.stop();
@@ -99,24 +99,30 @@ impl<S: Source> Phone<S> {
         self.input = input::Input::default();
     }
 
+    fn close(&mut self) -> io::Result<()> {
+        self.shutdown();
+        self.wfd = wfd::Server::bind()?;
+        Ok(())
+    }
+
     fn tick(&mut self) -> io::Result<()> {
         let size = self.source.size();
         for event in self.control.poll(self.wfd.port(), size)? {
             match event {
                 control::Event::Open => self.opened = Some(Instant::now()),
                 control::Event::Input(kind, body) => {
-                    if let Some(args) = self.input.decode(kind, &body, size) {
-                        self.source.input(args);
+                    if let Some((args, wheel)) = self.input.decode(kind, &body, size) {
+                        self.source.input(args, wheel);
                     }
                 }
-                control::Event::Close => self.close(),
+                control::Event::Close => self.close()?,
             }
         }
         if let Some(opened) = self.opened {
             if self.playing.is_none() && opened.elapsed() >= Duration::from_secs(12) {
-                self.close();
+                self.close()?;
             } else if let Err(error) = self.video() {
-                self.close();
+                self.close()?;
                 eprintln!("video session ended: {error}");
             }
         }
@@ -131,7 +137,7 @@ impl<S: Source> Phone<S> {
                     self.playing = Some(Instant::now());
                 }
                 wfd::Event::Keyframe => self.source.keyframe(),
-                wfd::Event::Close => self.close(),
+                wfd::Event::Close => self.close()?,
             }
         }
         if let Some(start) = self.playing {
@@ -152,7 +158,7 @@ impl<S: Source> Phone<S> {
 
 impl<S: Source> Drop for Phone<S> {
     fn drop(&mut self) {
-        self.close();
+        self.shutdown();
     }
 }
 
@@ -205,8 +211,8 @@ fn main() -> io::Result<()> {
         [arg] if arg == "--fixture" => serve(Fixture::default(), "fixture", "Test Phone", publish),
         [arg, serial] if arg == "--adb" => {
             let device = adb::Device::new(serial)?;
-            let avd = device.avd_name()?;
-            serve(device, &format!("avd/{avd}"), "Android Emulator", publish)
+            let id = format!("avd/{}", device.avd_name());
+            serve(device, &id, "Android Emulator", publish)
         }
         #[cfg(target_os = "macos")]
         [arg] if arg == "--discover" && !publish => {

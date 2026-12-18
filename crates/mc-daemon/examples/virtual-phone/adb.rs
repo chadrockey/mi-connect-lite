@@ -1,20 +1,23 @@
 mod annex_b;
+mod requests;
 
 use std::io::{self, Read};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::Source;
 use annex_b::Frames;
+use requests::{Pending, Requests, Signals};
 
 type Size = (u32, u32);
 
 pub(super) struct Device {
     serial: String,
+    avd: String,
     size: Size,
     stream: Option<Stream>,
 }
@@ -25,15 +28,10 @@ enum Video {
     Error(io::Error),
 }
 
-enum Request {
-    Input(Vec<String>),
-    Keyframe,
-}
-
 struct Stream {
     video: Receiver<Video>,
-    requests: SyncSender<Request>,
-    stopped: Arc<AtomicBool>,
+    requests: Requests,
+    signals: Arc<Signals>,
     worker: JoinHandle<()>,
     frames: Frames,
     last_data: Instant,
@@ -111,19 +109,33 @@ impl Device {
         }
         Ok(Self {
             serial: serial.to_owned(),
+            avd: avd_name(serial)?,
             size: dimensions(serial)?,
             stream: None,
         })
     }
 
-    pub(super) fn avd_name(&self) -> io::Result<String> {
-        let value = query(&self.serial, &["getprop", "ro.boot.qemu.avd_name"])?;
-        let name = value.trim();
-        if name.is_empty() {
-            return Err(io::Error::other("emulator did not report its AVD name"));
-        }
-        Ok(name.to_string())
+    pub(super) fn avd_name(&self) -> &str {
+        &self.avd
     }
+}
+
+fn avd_name(serial: &str) -> io::Result<String> {
+    let value = query(serial, &["getprop", "ro.boot.qemu.avd_name"])?;
+    let name = value.trim();
+    if name.is_empty() {
+        return Err(io::Error::other("emulator did not report its AVD name"));
+    }
+    Ok(name.to_string())
+}
+
+fn require_same_avd(expected: &str, actual: &str) -> io::Result<()> {
+    if actual != expected {
+        return Err(io::Error::other(
+            "a different AVD is now using this emulator port",
+        ));
+    }
+    Ok(())
 }
 
 impl Source for Device {
@@ -136,19 +148,20 @@ impl Source for Device {
             return Ok(());
         }
         let (output, video) = mpsc::sync_channel(8);
-        let (requests, commands) = mpsc::sync_channel(16);
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stop = Arc::clone(&stopped);
+        let (requests, commands) = Requests::channel();
+        let signals = Arc::new(Signals::default());
+        let worker_signals = Arc::clone(&signals);
+        let avd = self.avd.clone();
         let serial = self.serial.clone();
         let worker = thread::Builder::new().spawn(move || {
-            if let Err(err) = record(&serial, &commands, &output, &stop) {
+            if let Err(err) = record(&serial, &avd, &commands, &output, &worker_signals) {
                 let _ = output.send(Video::Error(err));
             }
         })?;
         self.stream = Some(Stream {
             video,
             requests,
-            stopped,
+            signals,
             worker,
             frames: Frames::default(),
             last_data: Instant::now(),
@@ -156,15 +169,15 @@ impl Source for Device {
         Ok(())
     }
 
-    fn input(&mut self, args: Vec<String>) {
-        if let Some(stream) = &self.stream {
-            let _ = stream.requests.try_send(Request::Input(args));
+    fn input(&mut self, args: Vec<String>, wheel: bool) {
+        if let Some(stream) = &mut self.stream {
+            stream.requests.push(self.size, args, wheel);
         }
     }
 
     fn keyframe(&mut self) {
         if let Some(stream) = &self.stream {
-            let _ = stream.requests.try_send(Request::Keyframe);
+            stream.signals.refresh.store(true, Ordering::Relaxed);
         }
     }
 
@@ -201,7 +214,7 @@ impl Source for Device {
 
     fn stop(&mut self) {
         if let Some(stream) = self.stream.take() {
-            stream.stopped.store(true, Ordering::Relaxed);
+            stream.signals.stopped.store(true, Ordering::Relaxed);
             drop(stream.video);
             drop(stream.requests);
             let _ = stream.worker.join();
@@ -217,15 +230,22 @@ impl Drop for Device {
 
 fn record(
     serial: &str,
-    requests: &Receiver<Request>,
+    avd: &str,
+    requests: &Receiver<Pending>,
     video: &SyncSender<Video>,
-    stop: &AtomicBool,
+    signals: &Signals,
 ) -> io::Result<()> {
+    let stop = &signals.stopped;
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let mut size = dimensions(serial)?;
     while !stop.load(Ordering::Relaxed) {
-        if video.send(Video::Reset(size)).is_err() {
+        require_same_avd(avd, &avd_name(serial)?)?;
+        if stop.load(Ordering::Relaxed) || video.send(Video::Reset(size)).is_err() {
             break;
         }
+        signals.refresh.store(false, Ordering::Relaxed);
         let mut recorder = shell(serial)
             .args([
                 "exec",
@@ -252,9 +272,10 @@ fn record(
         });
         let started = Instant::now();
         let mut checked = started;
-        let mut refresh = false;
         while !stop.load(Ordering::Relaxed) && !reader.is_finished() {
-            if refresh && started.elapsed() >= Duration::from_secs(1) {
+            if signals.refresh.load(Ordering::Relaxed)
+                && started.elapsed() >= Duration::from_secs(1)
+            {
                 break;
             }
             if checked.elapsed() >= Duration::from_millis(500) {
@@ -266,14 +287,19 @@ fn record(
                     break;
                 }
             }
+            if stop.load(Ordering::Relaxed) || reader.is_finished() {
+                break;
+            }
             match requests.recv_timeout(Duration::from_millis(40)) {
-                Ok(Request::Input(args)) => {
+                Ok(pending) => {
+                    let Some(args) = signals.take(&pending, size) else {
+                        continue;
+                    };
                     let words: Vec<_> = args.iter().map(String::as_str).collect();
                     if let Err(error) = query(serial, &words) {
                         eprintln!("adb input failed for {serial}: {error}");
                     }
                 }
-                Ok(Request::Keyframe) => refresh = true,
                 Err(RecvTimeoutError::Disconnected) => break,
                 _ => {}
             }
@@ -298,6 +324,12 @@ fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_an_avd_reusing_the_original_emulator_port() {
+        assert!(require_same_avd("Test", "Test").is_ok());
+        assert!(require_same_avd("Test", "Other").is_err());
+    }
 
     #[test]
     fn rejects_unqualified_serials_and_network_targets() {

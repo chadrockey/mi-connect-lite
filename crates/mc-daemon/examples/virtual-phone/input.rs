@@ -11,10 +11,16 @@ pub(super) struct Input {
 }
 
 impl Input {
-    pub(super) fn decode(&mut self, kind: u8, body: &[u8], size: Point) -> Option<Vec<String>> {
+    pub(super) fn decode(
+        &mut self,
+        kind: u8,
+        body: &[u8],
+        size: Point,
+    ) -> Option<(Vec<String>, bool)> {
         let fields = pb::decode(body).ok()?;
         let action = pb::varint(&fields, 3);
-        match kind {
+        let wheel = kind == MSG_MOUSE && matches!(action, Some(6..=9));
+        let args = match kind {
             MSG_COMMAND if pb::boolean(&fields, 2)? => {
                 let code = match action? {
                     0 => 3,
@@ -54,7 +60,8 @@ impl Input {
                 _ => None,
             },
             _ => None,
-        }
+        }?;
+        Some((args, wheel))
     }
 
     fn pointer(&mut self, kind: u8, action: u64, position: Option<Point>) -> Option<Vec<String>> {
@@ -138,11 +145,13 @@ mod tests {
     fn gestures_commit_on_release_and_invalid_touches_cancel() {
         let mut input = Input::default();
         let mut send = |action, x| {
-            input.decode(
-                MSG_FINGER,
-                &ProtoFinger::single(1, 1, action, x, 25).encode(),
-                (100, 200),
-            )
+            input
+                .decode(
+                    MSG_FINGER,
+                    &ProtoFinger::single(1, 1, action, x, 25).encode(),
+                    (100, 200),
+                )
+                .map(|(args, _)| args)
         };
         assert_eq!(send(TouchAction::Down, 10), None);
         assert_eq!(
@@ -169,18 +178,20 @@ mod tests {
     #[test]
     fn text_only_forwards_safe_ascii() {
         let send = |text: &str| {
-            Input::default().decode(
-                MSG_KEYBOARD,
-                &ProtoKeyboard {
-                    session_id: 1,
-                    screen_id: 1,
-                    key_event: None,
-                    text: text.into(),
-                    is_android_key: false,
-                }
-                .encode(),
-                (100, 200),
-            )
+            Input::default()
+                .decode(
+                    MSG_KEYBOARD,
+                    &ProtoKeyboard {
+                        session_id: 1,
+                        screen_id: 1,
+                        key_event: None,
+                        text: text.into(),
+                        is_android_key: false,
+                    }
+                    .encode(),
+                    (100, 200),
+                )
+                .map(|(args, _)| args)
         };
         assert_eq!(
             send("hello world").unwrap(),
@@ -206,10 +217,9 @@ mod tests {
             event_time: 0,
         }
         .encode();
-        assert_eq!(
-            input.decode(MSG_MOUSE, &wheel, (240, 432)).unwrap(),
-            ["input", "swipe", "123", "250", "123", "186", "150"]
-        );
+        let (swipe, is_wheel) = input.decode(MSG_MOUSE, &wheel, (240, 432)).unwrap();
+        assert!(is_wheel);
+        assert_eq!(swipe, ["input", "swipe", "123", "250", "123", "186", "150"]);
         for (command_type, code) in [
             (CommandType::Home, "3"),
             (CommandType::Back, "4"),
@@ -224,7 +234,7 @@ mod tests {
                 .encode()
             };
             assert_eq!(
-                input.decode(MSG_COMMAND, &nav(true), (240, 432)).unwrap(),
+                input.decode(MSG_COMMAND, &nav(true), (240, 432)).unwrap().0,
                 ["input", "keyevent", code]
             );
             assert_eq!(input.decode(MSG_COMMAND, &nav(false), (240, 432)), None);
