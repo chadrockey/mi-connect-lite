@@ -116,7 +116,7 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
 
 ## 文档
 
-- [虚拟手机投屏测试](crates/mc-daemon/examples/virtual-phone/README.md) — 使用内置画面或 Android 模拟器在本机验证投屏和输入回传
+- [虚拟手机投屏测试](crates/mc-daemon/examples/virtual-phone/README.md) — 使用内置画面或 Android 模拟器验证投屏，支持通过 gRPC 测试音频、多点触控和键盘
 - [更新日志（CHANGELOG）](CHANGELOG.md) — 每个版本的发布说明与下载链接
 - [macOS 功能清单](docs/macos-features.md) — 功能、交互入口、底层模块与验证状态
 - [Windows 客户端](docs/windows-port.md) — 功能、平台差异与依赖
